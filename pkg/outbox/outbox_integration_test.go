@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,19 +14,42 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Needs Postgres: set TEST_DATABASE_URL and run with `-tags integration` (and `-p 1`:
-// the tests share the outbox table of that database).
+// Needs Postgres: set TEST_DATABASE_URL and run with `-tags integration`.
+//
+// Each test gets a schema of its own, dropped afterwards. The outbox table must not be created in
+// the public schema: the database belongs to a service whose migrations create that table, and a
+// table that already exists makes them fail on a fresh database.
 func newTestStore(t *testing.T) (*PGStore, *pgxpool.Pool) {
 	t.Helper()
 	url := os.Getenv("TEST_DATABASE_URL")
 	if url == "" {
 		t.Skip("TEST_DATABASE_URL not set")
 	}
-	pool, err := pgxpool.New(context.Background(), url)
+	ctx := context.Background()
+
+	admin, err := pgxpool.New(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(admin.Close)
+
+	schema := "outbox_test_" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
+	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = admin.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE") })
+
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema // the unqualified table name resolves here
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
+
 	if _, err := pool.Exec(context.Background(), Schema); err != nil {
 		t.Fatalf("create schema: %v", err)
 	}
