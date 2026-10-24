@@ -67,7 +67,6 @@ resource "aws_iam_role" "task" {
 }
 
 resource "aws_iam_role_policy" "task" {
-  count  = var.task_policy_json != null ? 1 : 0
   name   = "application"
   role   = aws_iam_role.task.id
   policy = var.task_policy_json
@@ -139,7 +138,7 @@ resource "aws_ecs_service" "this" {
     rollback = true
   }
 
-  health_check_grace_period_seconds = var.target_group_arn == null ? null : 60
+  health_check_grace_period_seconds = var.load_balanced ? 60 : null
   enable_execute_command            = false
   wait_for_steady_state             = false
 
@@ -150,7 +149,7 @@ resource "aws_ecs_service" "this" {
   }
 
   dynamic "load_balancer" {
-    for_each = var.target_group_arn == null ? [] : [1]
+    for_each = var.load_balanced ? [1] : []
     content {
       target_group_arn = var.target_group_arn
       container_name   = var.name

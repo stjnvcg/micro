@@ -252,6 +252,7 @@ module "order" {
 
   subnet_ids        = module.network.public_subnet_ids
   security_group_id = module.network.security_group_ids.service
+  load_balanced     = true
   target_group_arn  = module.gateway.target_group_arns["order"]
   use_spot          = var.use_fargate_spot
 
@@ -283,6 +284,7 @@ module "inventory" {
 
   subnet_ids        = module.network.public_subnet_ids
   security_group_id = module.network.security_group_ids.service
+  load_balanced     = var.expose_inventory_api
   target_group_arn  = var.expose_inventory_api ? module.gateway.target_group_arns["inventory"] : null
   use_spot          = var.use_fargate_spot
 

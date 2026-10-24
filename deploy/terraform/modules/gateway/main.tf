@@ -201,8 +201,6 @@ resource "aws_apigatewayv2_stage" "default" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "api_5xx" {
-  count = var.alerts_topic_arn == null ? 0 : 1
-
   alarm_name          = "${var.name}-api-5xx"
   alarm_description   = "The API returned server errors."
   namespace           = "AWS/ApiGateway"

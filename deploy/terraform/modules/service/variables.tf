@@ -51,7 +51,6 @@ variable "secret_arns" {
 variable "task_policy_json" {
   description = "IAM policy document (JSON) for what the application itself calls."
   type        = string
-  default     = null
 }
 
 variable "subnet_ids" {
@@ -62,8 +61,17 @@ variable "security_group_id" {
   type = string
 }
 
+# Whether the service sits behind the load balancer is a separate flag, not "target_group_arn is null":
+# the ARN is only known after apply, and Terraform cannot decide how many resources to plan from an
+# unknown value.
+variable "load_balanced" {
+  description = "Register the service with the target group below."
+  type        = bool
+  default     = false
+}
+
 variable "target_group_arn" {
-  description = "Load balancer target group, or null if nothing is routed to the service."
+  description = "Load balancer target group. Needed when load_balanced is true."
   type        = string
   default     = null
 }

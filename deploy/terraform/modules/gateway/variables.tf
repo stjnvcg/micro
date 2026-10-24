@@ -74,7 +74,6 @@ variable "log_retention_days" {
 }
 
 variable "alerts_topic_arn" {
-  description = "SNS topic told about server errors, or null for no alarm."
+  description = "SNS topic told about server errors."
   type        = string
-  default     = null
 }
