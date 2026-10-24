@@ -1,0 +1,24 @@
+# Binaries
+/bin/
+*.exe
+*.test
+*.out
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+
+# Terraform: working files and anything with local settings or state
+.terraform/
+*.tfstate
+*.tfstate.*
+terraform.tfvars
+*.auto.tfvars
+backend.hcl
+crash.log

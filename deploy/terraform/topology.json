@@ -1,0 +1,22 @@
+{
+  "topics": [
+    "inventory-events",
+    "order-events"
+  ],
+  "subscriptions": [
+    {
+      "topic": "inventory-events",
+      "queue": "order-service-inventory-events"
+    },
+    {
+      "topic": "order-events",
+      "queue": "inventory-service-order-events"
+    },
+    {
+      "topic": "order-events",
+      "queue": "notification-service-order-events"
+    }
+  ],
+  "max_receive_count": 5,
+  "visibility_timeout_seconds": 30
+}

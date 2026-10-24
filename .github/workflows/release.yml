@@ -1,0 +1,136 @@
+name: Release
+
+# Publishes the service images to the GitHub Container Registry, but only after the whole
+# CI passed on the same commit.
+#   - push to main  -> images tagged "main" and "sha-<commit>"
+#   - push of v1.2.3 -> images tagged 1.2.3, 1.2, 1 and "latest", plus a GitHub Release
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+# Two publishes of the same ref must not race on the tags they move.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    name: Publish (${{ matrix.service }})
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io with the workflow's own token
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [order, inventory, notification]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image name and tags
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          # metadata-action lower-cases the name, as registries require.
+          images: ghcr.io/${{ github.repository }}-${{ matrix.service }}
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix=sha-
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}},enable=${{ !startsWith(github.ref, 'refs/tags/v0.') }}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+          labels: |
+            org.opencontainers.image.title=micro-${{ matrix.service }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          build-args: SERVICE=${{ matrix.service }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # Supply-chain evidence stored next to the image.
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,scope=${{ matrix.service }},mode=max
+
+  # Ships the release that was just published to the ECS services. It runs only once the AWS side has
+  # been set up (the repository variable AWS_DEPLOY_ROLE_ARN exists, see deploy/terraform/README.md)
+  # and only for main. The "staging" environment of the repository can require an approval first.
+  deploy:
+    name: Deploy to staging
+    needs: publish
+    if: ${{ vars.AWS_DEPLOY_ROLE_ARN != '' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    environment: staging
+    # Two deployments must not overlap, and a running one is never cancelled halfway.
+    concurrency:
+      group: deploy-staging
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read # read the images from ghcr.io
+      id-token: write # exchange the GitHub identity for AWS credentials
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Deploy
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+          NAME_PREFIX: ${{ vars.NAME_PREFIX }}
+          API_ENDPOINT: ${{ vars.API_ENDPOINT }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          # The images were published as ghcr.io/<owner>/<repo>-<service>:sha-<7 characters of the commit>.
+          export SOURCE_PREFIX="ghcr.io/${REPOSITORY,,}"
+          export IMAGE_TAG="sha-${GITHUB_SHA::7}"
+          bash deploy/scripts/deploy.sh
+
+  github-release:
+    name: GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release
+    steps:
+      - uses: actions/checkout@v7
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Versions with a suffix (v1.2.0-rc.1) are marked as pre-releases.
+          flags=""
+          case "${GITHUB_REF_NAME}" in *-*) flags="--prerelease" ;; esac
+          gh release create "${GITHUB_REF_NAME}" --generate-notes --verify-tag $flags

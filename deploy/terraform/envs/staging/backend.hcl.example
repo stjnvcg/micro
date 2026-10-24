@@ -1,0 +1,7 @@
+# Copy to backend.hcl (it is git-ignored) and fill in the bucket printed by the bootstrap stack:
+#   terraform -chdir=deploy/terraform/bootstrap output -raw backend_config
+bucket       = "micro-tfstate-<account id>-eu-north-1"
+key          = "staging/terraform.tfstate"
+region       = "eu-north-1"
+use_lockfile = true
+encrypt      = true

@@ -1,0 +1,33 @@
+version: 2
+
+# Dependabot opens pull requests for outdated or vulnerable dependencies. CI then
+# runs on them like on any other change.
+updates:
+  - package-ecosystem: gomod
+    directories:
+      - /pkg
+      - /services/order
+      - /services/inventory
+      - /services/notification
+      - /e2e
+    schedule:
+      interval: weekly
+    groups:
+      aws-sdk:
+        patterns: ["github.com/aws/*"]
+      minor-and-patch:
+        update-types: [minor, patch]
+    open-pull-requests-limit: 10
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly

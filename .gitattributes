@@ -1,0 +1,5 @@
+# Keep line endings identical on every machine: Go tooling, shell scripts and the
+# Dockerfile break or report diffs with CRLF.
+* text=auto eol=lf
+*.png binary
+*.jpg binary

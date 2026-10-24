@@ -1,0 +1,15 @@
+# Copy to terraform.tfvars (git-ignored) and adjust.
+
+alert_email       = "you@example.com"
+github_repository = "your-github-user/micro"
+
+# AWS CLI profile (the one `aws login` was run for)
+aws_profile = "micro"
+
+# Windows only: the database task script needs a POSIX shell.
+# local_exec_interpreter = ["C:/Program Files/Git/bin/bash.exe", "-c"]
+
+# The browser origins of your web apps, once they have a real address:
+# web_callback_urls    = ["https://app.example.com/callback"]
+# web_logout_urls      = ["https://app.example.com/"]
+# cors_allowed_origins = ["https://app.example.com"]

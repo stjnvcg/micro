@@ -1,0 +1,57 @@
+name: Security
+
+# New vulnerabilities are published every week, also for code that did not change.
+# This keeps watching main between pull requests.
+on:
+  schedule:
+    - cron: "17 5 * * 1" # Mondays 05:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  govulncheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: 1.26.x
+          check-latest: true
+          cache-dependency-path: "**/go.sum"
+      - run: go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
+      - name: govulncheck
+        run: |
+          for m in pkg services/order services/inventory services/notification; do
+            echo "::group::$m"
+            (cd "$m" && govulncheck ./...)
+            echo "::endgroup::"
+          done
+
+  images:
+    name: Image scan (${{ matrix.service }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [order, inventory, notification]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - name: Build from scratch, so the newest base image is picked up
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          build-args: SERVICE=${{ matrix.service }}
+          load: true
+          push: false
+          no-cache: true
+          pull: true
+          tags: micro-${{ matrix.service }}:scan
+      - name: Trivy
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:0.76.1 image --quiet \
+            --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 \
+            micro-${{ matrix.service }}:scan

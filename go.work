@@ -1,0 +1,9 @@
+go 1.26.0
+
+use (
+	./e2e
+	./pkg
+	./services/inventory
+	./services/notification
+	./services/order
+)

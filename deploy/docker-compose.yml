@@ -1,0 +1,80 @@
+name: micro
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-micro}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-micro}
+    ports:
+      - "55432:5432" # not 5432: a local Postgres often already listens there
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-micro}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Emulates SNS/SQS locally so the same AWS SDK code runs against AWS later.
+  localstack:
+    image: localstack/localstack:4.4
+    environment:
+      SERVICES: sns,sqs
+      AWS_DEFAULT_REGION: eu-north-1
+    ports:
+      - "4566:4566"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:4566/_localstack/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Local identity provider (OpenID Connect). The "micro" realm is imported at startup from
+  # keycloak/realm-micro.json: clients web, mobile, service and dev-cli, users alice, bob and
+  # admin (password = user name). DEVELOPMENT ONLY: fixed passwords and secrets, plain HTTP.
+  # In AWS, Cognito plays this role; the services only see an issuer, a JWKS URL and an audience.
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.1
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      # Fixes the issuer ("iss") of every token to http://localhost:8180/realms/micro.
+      KC_HOSTNAME: http://localhost:8180
+      KC_HTTP_ENABLED: "true"
+      KC_HEALTH_ENABLED: "true"
+    ports:
+      - "8180:8080"
+    volumes:
+      - ./keycloak:/opt/keycloak/data/import:ro
+    healthcheck:
+      # The image has no curl; ask the management port (9000) over a plain TCP socket.
+      test:
+        - CMD-SHELL
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/9000 &&
+          printf 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 &&
+          grep -q '"status": "UP"' <&3
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 20s
+
+volumes:
+  postgres-data:
+  redis-data:

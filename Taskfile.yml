@@ -1,0 +1,173 @@
+# Cross-platform task runner (https://taskfile.dev). Install: winget install Task.Task
+version: "3"
+
+vars:
+  COMPOSE: docker compose -f deploy/docker-compose.yml
+  PACKAGES: ./pkg/... ./services/order/... ./services/inventory/... ./services/notification/...
+
+tasks:
+  up:
+    desc: Start Postgres, Redis, LocalStack (SNS/SQS) and Keycloak (takes about a minute)
+    cmds:
+      - "{{.COMPOSE}} up -d --wait"
+
+  down:
+    desc: Stop the local infrastructure (keeps data)
+    cmds:
+      - "{{.COMPOSE}} down"
+
+  reset:
+    desc: Stop the local infrastructure and delete all data
+    cmds:
+      - "{{.COMPOSE}} down -v"
+
+  ps:
+    desc: Show infrastructure status
+    cmds:
+      - "{{.COMPOSE}} ps"
+
+  build:
+    desc: Build all services
+    cmds:
+      - go build {{.PACKAGES}}
+
+  vet:
+    desc: Run go vet (including the integration and e2e tagged tests)
+    cmds:
+      - go vet -tags "integration e2e" {{.PACKAGES}} ./e2e/...
+
+  lint:
+    desc: Lint every Go module with golangci-lint (same version as CI)
+    cmds:
+      - for: [pkg, services/order, services/inventory, services/notification, e2e]
+        cmd: cd {{.ITEM}} && go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run ./...
+
+  vuln:
+    desc: Scan dependencies and the standard library for known vulnerabilities (needs the newest Go patch release)
+    cmds:
+      - for: [pkg, services/order, services/inventory, services/notification]
+        cmd: cd {{.ITEM}} && go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+
+  docker:build:
+    desc: Build the container images (micro-<service>:dev)
+    cmds:
+      - for: [order, inventory, notification]
+        cmd: docker build --build-arg SERVICE={{.ITEM}} -t micro-{{.ITEM}}:dev .
+
+  docker:scan:
+    desc: Scan the container images with Trivy (run `task docker:build` first)
+    cmds:
+      - for: [order, inventory, notification]
+        cmd: docker run --rm -v //var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.76.1 image --quiet --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 micro-{{.ITEM}}:dev
+
+  topology:
+    desc: Regenerate deploy/terraform/topology.json from the Go code (CI fails if it is stale)
+    cmds:
+      - go run ./pkg/cmd/topology > deploy/terraform/topology.json
+
+  tf:check:
+    desc: Terraform format and validate (no AWS access needed)
+    cmds:
+      - terraform fmt -check -recursive -diff deploy/terraform
+      - for: [bootstrap, envs/staging]
+        cmd: terraform -chdir=deploy/terraform/{{.ITEM}} init -backend=false -input=false -no-color > /dev/null && terraform -chdir=deploy/terraform/{{.ITEM}} validate
+
+  tf:scan:
+    desc: Security scan of the Terraform code with Trivy
+    cmds:
+      - docker run --rm -v //{{.ROOT_DIR | replace ":" "" | replace "\\" "/"}}/deploy/terraform:/tf:ro aquasec/trivy:0.76.1 config --quiet --severity MEDIUM,HIGH,CRITICAL --exit-code 1 /tf
+
+  test:deploy-script:
+    desc: Test deploy/scripts/deploy.sh against fake aws, docker and curl commands
+    cmds:
+      - docker run --rm -v "{{.ROOT_DIR}}:/src" -w /src alpine sh -c "apk add -q bash jq curl && bash deploy/scripts/test_deploy.sh"
+
+  ci:
+    desc: The checks CI runs that need no Docker infrastructure (lint, vet, unit tests)
+    cmds:
+      - task: lint
+      - task: vet
+      - task: test
+
+  test:
+    desc: Run unit tests (no Docker needed)
+    cmds:
+      - go test -count=1 {{.PACKAGES}}
+
+  test:race:
+    desc: Run unit tests with the race detector (needs cgo; used in CI on Linux)
+    cmds:
+      - go test -race -count=1 {{.PACKAGES}}
+
+  provision:
+    desc: Create the SNS topics, SQS queues, DLQs and subscriptions in LocalStack (run once after `task up`, before the services)
+    env:
+      AWS_ENDPOINT_URL: http://localhost:4566
+      AWS_REGION: eu-north-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+    cmds:
+      - go run ./pkg/cmd/provision
+
+  test:integration:
+    desc: Run integration tests against the compose Postgres, Redis and LocalStack (run `task up` first)
+    env:
+      TEST_DATABASE_URL: postgres://micro:micro@localhost:55432/orders?sslmode=disable
+      TEST_INVENTORY_DATABASE_URL: postgres://micro:micro@localhost:55432/inventory?sslmode=disable
+      TEST_REDIS_ADDR: localhost:6379
+      TEST_KEYCLOAK_URL: http://localhost:8180
+      AWS_ENDPOINT_URL: http://localhost:4566
+    cmds:
+      # -p 1: the outbox tests share one table, so packages must not run at the same time.
+      - go test -count=1 -p 1 -tags integration {{.PACKAGES}}
+
+  test:e2e:
+    desc: Build and start the real services and test the whole saga (run `task up` first, stop locally running services)
+    cmds:
+      - go test -count=1 -tags e2e -timeout 5m -v ./e2e/...
+
+  token:
+    desc: "Print an access token from the local Keycloak: task token -- alice (also bob, admin, service)"
+    cmds:
+      - go run ./pkg/cmd/devtoken {{.CLI_ARGS}}
+
+  run:order:
+    desc: Run order-service on :8090 (needs `task up`)
+    env:
+      DATABASE_URL: postgres://micro:micro@localhost:55432/orders?sslmode=disable
+      REDIS_ADDR: localhost:6379
+      AUTH_ISSUER: http://localhost:8180/realms/micro
+      AUTH_JWKS_URL: http://localhost:8180/realms/micro/protocol/openid-connect/certs
+      AUTH_AUDIENCE: micro-api
+      CORS_ALLOWED_ORIGINS: http://localhost:3000
+      AWS_ENDPOINT_URL: http://localhost:4566
+      AWS_REGION: eu-north-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+    cmds:
+      - go run ./services/order/cmd/order
+
+  run:inventory:
+    desc: Run inventory-service on :8091 (needs `task up`)
+    env:
+      DATABASE_URL: postgres://micro:micro@localhost:55432/inventory?sslmode=disable
+      AUTH_ISSUER: http://localhost:8180/realms/micro
+      AUTH_JWKS_URL: http://localhost:8180/realms/micro/protocol/openid-connect/certs
+      AUTH_AUDIENCE: micro-api
+      AWS_ENDPOINT_URL: http://localhost:4566
+      AWS_REGION: eu-north-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+    cmds:
+      - go run ./services/inventory/cmd/inventory
+
+  run:notification:
+    desc: Run notification-service on :8092 (needs `task up`)
+    env:
+      REDIS_ADDR: localhost:6379
+      AWS_ENDPOINT_URL: http://localhost:4566
+      AWS_REGION: eu-north-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+    cmds:
+      - go run ./services/notification/cmd/notification

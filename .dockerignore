@@ -1,0 +1,12 @@
+.git
+.github
+.vscode
+.idea
+bin
+e2e
+deploy
+**/*_test.go
+*.md
+.env
+.env.*
+CLAUDE.md

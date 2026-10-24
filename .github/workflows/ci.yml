@@ -1,0 +1,254 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call: # the release workflow runs the full CI before publishing anything
+
+# A newer push to the same pull request replaces the running CI; runs on main are never cancelled.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  # Go modules of this repository (go.work ties them together locally).
+  GO_MODULES: "pkg services/order services/inventory services/notification"
+  GO_PACKAGES: "./pkg/... ./services/order/... ./services/inventory/... ./services/notification/..."
+
+jobs:
+  lint:
+    name: Lint (${{ matrix.module }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [pkg, services/order, services/inventory, services/notification, e2e]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: 1.26.x
+          check-latest: true
+          cache-dependency-path: "**/go.sum"
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15.0
+          working-directory: ${{ matrix.module }}
+
+  vuln:
+    name: Vulnerability scan (govulncheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          # The newest patch release matters: the standard library is part of what we ship.
+          go-version: 1.26.x
+          check-latest: true
+          cache-dependency-path: "**/go.sum"
+      - run: go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
+      - name: govulncheck
+        run: |
+          for m in $GO_MODULES; do
+            echo "::group::$m"
+            (cd "$m" && govulncheck ./...)
+            echo "::endgroup::"
+          done
+
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: 1.26.x
+          check-latest: true
+          cache-dependency-path: "**/go.sum"
+      - name: go vet
+        run: go vet -tags "integration e2e" $GO_PACKAGES ./e2e/...
+      - name: go test -race
+        run: go test -race -count=1 -timeout 5m $GO_PACKAGES
+
+  integration:
+    name: Integration and end-to-end tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: micro
+          POSTGRES_PASSWORD: micro
+        ports: ["55432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U micro"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+      localstack:
+        image: localstack/localstack:4.4
+        env:
+          SERVICES: sns,sqs
+          AWS_DEFAULT_REGION: eu-north-1
+        ports: ["4566:4566"]
+        options: >-
+          --health-cmd "curl -fs http://localhost:4566/_localstack/health"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgres://micro:micro@localhost:55432/orders?sslmode=disable
+      TEST_INVENTORY_DATABASE_URL: postgres://micro:micro@localhost:55432/inventory?sslmode=disable
+      TEST_REDIS_ADDR: localhost:6379
+      TEST_KEYCLOAK_URL: http://localhost:8180
+      AWS_ENDPOINT_URL: http://localhost:4566
+      AWS_REGION: eu-north-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Start Keycloak (the identity provider)
+        # Started first so it boots while Go is set up; the realm comes from deploy/keycloak.
+        # A service container cannot take command arguments or mounts, hence plain docker run.
+        run: |
+          docker run -d --name keycloak -p 8180:8080 -p 9000:9000 \
+            -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin \
+            -e KC_HOSTNAME=http://localhost:8180 -e KC_HTTP_ENABLED=true -e KC_HEALTH_ENABLED=true \
+            -v "$PWD/deploy/keycloak:/opt/keycloak/data/import:ro" \
+            quay.io/keycloak/keycloak:26.8.1 start-dev --import-realm
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: 1.26.x
+          check-latest: true
+          cache-dependency-path: "**/go.sum"
+
+      - name: Create the service databases
+        run: |
+          # Same as deploy/postgres/init.sql, which only the compose file can mount.
+          PGPASSWORD=micro psql -h localhost -p 55432 -U micro -d postgres \
+            -c 'CREATE DATABASE orders' -c 'CREATE DATABASE inventory'
+
+      - name: Wait for Keycloak
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fs http://localhost:9000/health/ready > /dev/null; then echo "Keycloak is ready"; exit 0; fi
+            sleep 3
+          done
+          docker logs keycloak
+          echo "Keycloak did not become ready" >&2
+          exit 1
+
+      - name: Integration tests
+        # -p 1: the outbox tests of different packages share one table.
+        run: go test -race -count=1 -p 1 -timeout 10m -tags integration $GO_PACKAGES
+
+      - name: End-to-end tests
+        # Builds and starts the real order, inventory and notification binaries.
+        run: go test -count=1 -timeout 10m -tags e2e -v ./e2e/...
+
+  docker:
+    name: Image (${{ matrix.service }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [order, inventory, notification]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          build-args: SERVICE=${{ matrix.service }}
+          load: true
+          push: false
+          tags: micro-${{ matrix.service }}:ci
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,scope=${{ matrix.service }},mode=max
+
+      - name: Scan the image for vulnerabilities (Trivy)
+        # Official image, pinned to a version. Fails on fixable HIGH/CRITICAL findings in the
+        # OS layer and in the Go dependencies compiled into the binary.
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:0.76.1 image --quiet \
+            --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 \
+            micro-${{ matrix.service }}:ci
+
+      - name: The container starts as a non-root user
+        run: |
+          user=$(docker inspect micro-${{ matrix.service }}:ci --format '{{.Config.User}}')
+          echo "image user: $user"
+          test "$user" = "nonroot:nonroot"
+
+  infrastructure:
+    name: Infrastructure (Terraform) and deploy script
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: 1.26.x
+          check-latest: true
+          cache-dependency-path: "**/go.sum"
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.16.6
+          terraform_wrapper: false
+
+      - name: The messaging topology in Terraform is the one in the code
+        # topology.json is generated from events.Topology; Terraform creates what it lists.
+        run: |
+          go run ./pkg/cmd/topology | diff -u deploy/terraform/topology.json - \
+            || { echo "::error::deploy/terraform/topology.json is stale. Run: go run ./pkg/cmd/topology > deploy/terraform/topology.json"; exit 1; }
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff deploy/terraform
+
+      - name: terraform validate
+        run: |
+          for dir in deploy/terraform/bootstrap deploy/terraform/envs/staging; do
+            echo "::group::$dir"
+            terraform -chdir="$dir" init -backend=false -input=false
+            terraform -chdir="$dir" validate
+            echo "::endgroup::"
+          done
+
+      - name: Security scan of the Terraform code (Trivy)
+        # Findings that were judged and accepted carry a #trivy:ignore comment with the reason.
+        run: |
+          docker run --rm -v "$PWD/deploy/terraform:/tf:ro" aquasec/trivy:0.76.1 config \
+            --quiet --severity MEDIUM,HIGH,CRITICAL --exit-code 1 /tf
+
+      - name: shellcheck the deploy script
+        run: |
+          docker run --rm -v "$PWD/deploy/scripts:/mnt:ro" koalaman/shellcheck:stable -S warning -x \
+            /mnt/deploy.sh /mnt/test_deploy.sh
+
+      - name: Test the deploy script (fake aws, docker and curl)
+        run: bash deploy/scripts/test_deploy.sh
+  # One stable name for branch protection: require this job instead of every job above.
+  ci-ok:
+    name: CI passed
+    if: always()
+    needs: [lint, vuln, test, integration, docker, infrastructure]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check results
+        run: |
+          echo '${{ toJSON(needs) }}'
+          if [ "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}" = "true" ]; then
+            echo "at least one required job did not succeed"
+            exit 1
+          fi
