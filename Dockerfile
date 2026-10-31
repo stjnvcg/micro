@@ -5,7 +5,7 @@
 # SERVICE is one of: order, inventory, notification.
 
 # ---- build ------------------------------------------------------------------
-FROM golang:1.26-alpine AS build
+FROM golang:1.27-alpine AS build
 ARG SERVICE
 RUN test -n "$SERVICE" || (echo "pass --build-arg SERVICE=<order|inventory|notification>" && false)
 
